@@ -4,7 +4,8 @@ import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import * as CANNON from 'cannon-es';
 import { initVR } from './vr.js';
-import { buildTown } from './town.js';
+import { buildTown, buildGround } from './town.js';
+import { createAtmosphere } from './Atmosphere.js';
 
 /* =====================================================================
    CONFIGURACIÓN: aquí cambias rutas y ajustes sin tocar el resto
@@ -74,7 +75,9 @@ const CONFIG = {
 
   arenaHalf: 40,          // el escenario mide (2*arenaHalf)² metros
   fog: { color: 0xcbc8c2, near: 14, far: 80 }, // niebla gris clara
-  sunPosition: new THREE.Vector3(40, 22, 30),  // ajústala para que coincida con el sol del HDR
+  sunPosition: new THREE.Vector3(40, 22, 30),  // (ya no se usa: el sol se mueve con el ciclo día/noche)
+  dayLength: 360,         // segundos reales que dura un día completo (de día a noche y otra vez a día)
+  startTime: 0.7,         // hora inicial: 0 = medianoche · 0.25 = amanecer · 0.5 = mediodía · 0.75 = atardecer
 };
 window.CONFIG = CONFIG; // para ajustar valores desde la consola del navegador
 
@@ -172,7 +175,7 @@ async function setupSky() {
     tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
     tex.mapping = THREE.EquirectangularReflectionMapping;
   }
-  scene.background = tex;
+  scene.background = null;   // el cielo lo dibuja atmosphere.js (día/noche); el HDR solo ilumina/refleja
   scene.environment = pmrem.fromEquirectangular(tex).texture;
   scene.environmentIntensity = 0.5;
   pmrem.dispose();
@@ -269,42 +272,15 @@ async function setupGround() {
   const tex = await new Promise((res) =>
     texLoader.load(CONFIG.groundTexture, res, undefined, () => { report(CONFIG.groundTexture); res(null); }));
 
-  let map = tex;
-  if (map) {
-    map.colorSpace = THREE.SRGBColorSpace;
-  } else {
-    map = canvasTex(512, 512, (g, w, h) => {
-      g.fillStyle = '#a07f55'; g.fillRect(0, 0, w, h);
-      for (let i = 0; i < 9000; i++) {
-        const l = 30 + Math.random() * 40;
-        g.fillStyle = `hsla(30, 35%, ${l}%, ${0.15 + Math.random() * 0.25})`;
-        g.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 3, 1 + Math.random() * 3);
-      }
-      for (let i = 0; i < 160; i++) {
-        g.fillStyle = `rgba(70,50,32,${0.25 + Math.random() * 0.3})`;
-        g.beginPath();
-        g.ellipse(Math.random() * w, Math.random() * h, 1 + Math.random() * 3, 1 + Math.random() * 2, 0, 0, 7);
-        g.fill();
-      }
-    });
-  }
-  map.wrapS = map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(60, 60);
-  map.anisotropy = 8;
-
-  const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(400, 400),
-    new THREE.MeshStandardMaterial({ map, roughness: 1, metalness: 0 })
-  );
-  mesh.rotation.x = -Math.PI / 2;
-  mesh.receiveShadow = true;
-  scene.add(mesh);
+  if (tex) tex.colorSpace = THREE.SRGBColorSpace;
+  buildGround({ scene, canvasTex, map: tex });
 }
 
 /* =====================================================================
    ILUMINACIÓN: sol bajo + hemisférica + fogata + farol
    ===================================================================== */
-scene.add(new THREE.HemisphereLight(0xffd9a8, 0x4a3524, 0.8));
+const hemi = new THREE.HemisphereLight(0xffd9a8, 0x4a3524, 0.8);
+scene.add(hemi);
 
 // Luz de relleno fría que sigue a la cámara: levanta los detalles oscuros del personaje
 const fill = new THREE.DirectionalLight(0xbfd2ff, 0.9);
@@ -321,23 +297,47 @@ scene.add(sun, sun.target);
 /* =====================================================================
    ESCENARIO: saloon, molino, cactus, fogata, farol, cerca perimetral
    ===================================================================== */
-const animated = { blades: null, fire: null, fireLight: null, lanternSwing: null };
+const animated = { blades: null, fire: null, fireLight: null, lanternSwing: null, lanternLight: null };
 
 function buildCactus(x, z, s = 1) {
-  const mat = new THREE.MeshStandardMaterial({ color: 0x4e7a43, roughness: 0.9 });
+  const tint = 0.85 + Math.random() * 0.3;
+  const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color(0x4e7a43).multiplyScalar(tint), roughness: 0.85, flatShading: true });
   const g = new THREE.Group();
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.35 * s, 0.4 * s, 3 * s, 10), mat);
-  trunk.position.y = 1.5 * s;
-  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.35 * s, 10, 8), mat);
-  cap.position.y = 3 * s;
+  const ribbed = (rt, rb, h, seg = 10) => {          // tronco con costillas verticales
+    const geo = new THREE.CylinderGeometry(rt, rb, h, seg * 2, 6), pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const a = Math.atan2(pos.getZ(i), pos.getX(i)), k = 1 + 0.08 * Math.cos(a * seg);
+      pos.setXYZ(i, pos.getX(i) * k, pos.getY(i), pos.getZ(i) * k);
+    }
+    geo.computeVertexNormals();
+    return new THREE.Mesh(geo, mat);
+  };
+  const trunk = ribbed(0.35 * s, 0.4 * s, 3 * s); trunk.position.y = 1.5 * s;
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.35 * s, 12, 8), mat); cap.position.y = 3 * s; cap.scale.y = 0.8;
   g.add(trunk, cap);
+  const spineM = new THREE.MeshBasicMaterial({ color: 0xe8dcb0 });
+  const addSpines = (cx, cy, cz, r, n) => {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * 6.28, yy = cy + (Math.random() - 0.5) * 2.4 * s;
+      const sp = new THREE.Mesh(new THREE.ConeGeometry(0.012 * s, 0.1 * s, 3), spineM);
+      sp.position.set(cx + Math.cos(a) * r, yy, cz + Math.sin(a) * r);
+      sp.rotation.set(Math.sin(a) * 1.4, 0, -Math.cos(a) * 1.4); g.add(sp);
+    }
+  };
+  addSpines(0, 1.5 * s, 0, 0.38 * s, 26);
   for (const side of [-1, 1]) {
-    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * s, 0.2 * s, 1.1 * s, 8), mat);
+    const arm = ribbed(0.2 * s, 0.2 * s, 1.1 * s, 8);
     arm.position.set(side * 0.65 * s, (1.7 + (side > 0 ? 0.3 : 0)) * s, 0);
-    const link = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * s, 0.2 * s, 0.5 * s, 8), mat);
+    const link = ribbed(0.2 * s, 0.2 * s, 0.5 * s, 8);
     link.rotation.z = Math.PI / 2;
     link.position.set(side * 0.4 * s, arm.position.y - 0.45 * s, 0);
-    g.add(arm, link);
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.2 * s, 8, 6), mat); tip.position.set(arm.position.x, arm.position.y + 0.55 * s, 0);
+    g.add(arm, link, tip);
+    addSpines(arm.position.x, arm.position.y, 0, 0.21 * s, 8);
+  }
+  if (Math.random() < 0.6) {                          // flores rosas en la punta
+    const fm = new THREE.MeshStandardMaterial({ color: 0xe0568a, roughness: 0.6 });
+    for (let i = 0; i < 3; i++) { const f = new THREE.Mesh(new THREE.SphereGeometry(0.09 * s, 6, 5), fm); f.position.set(Math.cos(i * 2.1) * 0.18 * s, 3.2 * s, Math.sin(i * 2.1) * 0.18 * s); g.add(f); }
   }
   g.position.set(x, 0, z);
   g.rotation.y = Math.random() * 6;
@@ -415,6 +415,7 @@ function buildLantern(x, z) {
   scene.add(g);
 
   animated.lanternSwing = swing;
+  animated.lanternLight = light;
   addStaticBox(x, 1.8, z, 0.12, 1.8, 0.12);
 }
 
@@ -462,6 +463,7 @@ function buildBoundary() {
    ===================================================================== */
 let tumbleweed = null;
 let vr = null;
+let atm = null;
 let town = { blockers: [], inTown: () => false, roads: [], rails: [], buildings: [], props: [] };
 
 function buildDynamicObjects() {
@@ -1712,9 +1714,10 @@ function animateScene(t) {
       f.scale.set(1, s, 1);
       f.position.y = 0.5 * s * (1 - i * 0.12) + 0.05;
     });
-    animated.fireLight.intensity = 36 + Math.sin(t * 13) * 6 + Math.random() * 6;
+    animated.fireLight.intensity = (36 + Math.sin(t * 13) * 6 + Math.random() * 6) * (0.45 + 0.9 * (atm ? atm.night : 0));
   }
   if (animated.lanternSwing) animated.lanternSwing.rotation.z = Math.sin(t * 1.3) * 0.09;
+  if (animated.lanternLight) animated.lanternLight.intensity = 22 * (0.2 + 0.9 * (atm ? atm.night : 0));
 }
 
 function loop() {
@@ -1748,8 +1751,8 @@ function loop() {
   animateScene(t);
 
   // El sol y su sombra acompañan al personaje
-  sun.position.copy(heroBody.position).add(CONFIG.sunPosition);
-  sun.target.position.copy(heroBody.position);
+  if (atm) atm.update(dt, camera, heroBody.position, town);
+  else { sun.position.copy(heroBody.position).add(CONFIG.sunPosition); sun.target.position.copy(heroBody.position); }
 
     if (vr) vr.update(dt, t, inVR, started && !paused);
   if (!inVR) {
@@ -1767,12 +1770,13 @@ function loop() {
    ARRANQUE
    ===================================================================== */
 async function init() {
+  atm = createAtmosphere({ scene, renderer, sun, fill, hemi, CONFIG });
   town = buildTown({ scene, canvasTex, addStaticBox, CONFIG, buildCactus });
   buildCampfire(10.5, 3.2);
   buildLantern(-2.5, -1.0);
   buildBoundary();
   buildDynamicObjects();
-   vr = initVR({ town, scene, camera, renderer, controls, heroBody, hero, dynamics, CONFIG, woodMat, addStaticBox, isGrounded, playShot, resetObjects, HERO_FEET,
+   vr = initVR({ town, atm, scene, camera, renderer, controls, heroBody, hero, dynamics, CONFIG, woodMat, addStaticBox, isGrounded, playShot, resetObjects, HERO_FEET,
     world, lockMouse, goHome,
     getMuted: () => muted,
     ensureRunning: () => { if (!started) startGame(); else if (paused) resume(); } });

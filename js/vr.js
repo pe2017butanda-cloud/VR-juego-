@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { makeRock } from './town.js';
 
 /* Módulo VR (Meta Quest 3): WebXR en primera persona, enemigos, vida y puntaje,
    efectos de daño, escenario ampliado y apariciones aleatorias. */
@@ -22,8 +24,8 @@ export function initVR(C) {
   // Tipos de enemigo: dmg = multiplicador de daño, pts = multiplicador de puntos
   const TYPES = {
     bandit: { w: 55, hp: 3, dmg: 1,   spd: 2.2, range: 22, keep: 7,  cd: [2, 3.5],   pts: 1,   sc: 1,    shirt: 0x5b3a22, pants: 0x2f3b4d, hat: 0x1c1410, band: 0xc8140a, tr: 0xff7a4a },
-    rifle:  { w: 25, hp: 3, dmg: 1.8, spd: 1.6, range: 34, keep: 15, cd: [3.2, 5],   pts: 1.5, sc: 1.02, shirt: 0x3d4a36, pants: 0x4a4036, hat: 0x6b5f50, band: 0x2c3a2a, tr: 0xffe27a },
-    brute:  { w: 20, hp: 8, dmg: 2.6, spd: 1.7, range: 16, keep: 5,  cd: [2.2, 3.4], pts: 3,   sc: 1.3,  shirt: 0x2a1c1c, pants: 0x1c1c22, hat: 0x0e0b09, band: 0x8a6a1c, tr: 0xff3a1a },
+    rifle:  { w: 25, hp: 4, dmg: 1.8, spd: 1.6, range: 34, keep: 15, cd: [3.2, 5],   pts: 1.5, sc: 1.02, shirt: 0x3d4a36, pants: 0x4a4036, hat: 0x6b5f50, band: 0x2c3a2a, tr: 0xffe27a },
+    brute:  { w: 20, hp: 12, dmg: 2.6, spd: 1.7, range: 16, keep: 5,  cd: [2.2, 3.4], pts: 4,   sc: 1.35,  shirt: 0x2a1c1c, pants: 0x1c1c22, hat: 0x0e0b09, band: 0x8a6a1c, tr: 0xff3a1a },
   };
   // ---- Dificultad progresiva: cada 500 puntos sube un nivel ----
   const level = () => 1 + Math.min(14, Math.floor(S.score / 500));
@@ -188,8 +190,9 @@ export function initVR(C) {
       g.fillStyle = hp > MAXHP * 0.3 ? '#c8140a' : '#ff3b2a'; g.fillRect(120, 29, 280 * Math.min(1, S.hp / MAXHP), 32);
       healthP.tex.needsUpdate = true;
     }
-    if (scoreP.key !== `${S.score}|${msg}|${level()}`) {
-      scoreP.key = `${S.score}|${msg}|${level()}`;
+    const clkKey = C.atm ? C.atm.clockText.slice(0, 4) : '';
+    if (scoreP.key !== `${S.score}|${msg}|${level()}|${clkKey}`) {
+      scoreP.key = `${S.score}|${msg}|${level()}|${clkKey}`;
       // Sin recuadro: solo texto con contorno oscuro para que se lea sobre cualquier fondo
       const g = scoreP.g;
       g.clearRect(0, 0, 420, 90);
@@ -198,7 +201,8 @@ export function initVR(C) {
       const t = `PUNTOS  ${S.score}`;
       g.strokeText(t, 6, 46); g.fillStyle = '#ead9b0'; g.fillText(t, 6, 46);
       g.font = '22px RDR, "Rubik Dirt", Impact, sans-serif'; g.textAlign = 'right';
-      const side = msg || `NIVEL ${level()}`;
+      const clk = C.atm ? C.atm.clockText.slice(0, 4) + '0' : '';
+      const side = msg || `${clk}  ·  NIVEL ${level()}`;
       g.strokeText(side, 414, 46); g.fillStyle = msg ? S.msgC : '#ffb84a'; g.fillText(side, 414, 46);
       scoreP.tex.needsUpdate = true;
     }
@@ -243,80 +247,191 @@ export function initVR(C) {
   /* ---------- Enemigos (bandidos con la misma estética del vaquero) ---------- */
   const enemies = [];
   const rc = new THREE.Raycaster();
-  function makeEnemy(type = 'bandit') {
-    const T = TYPES[type];
-    const g = new THREE.Group(), mm = [];
-    const M = (c, r = 0.85, m = 0) => { const x = new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m }); mm.push(x); return x; };
-    const add = (geo, mat, x, y, z, parent = g, rot) => {
-      const o = new THREE.Mesh(geo, mat); o.position.set(x, y, z);
-      if (rot) o.rotation.set(rot[0], rot[1], rot[2]);
-      o.castShadow = true; parent.add(o); return o;
+  /* ---------- Bandidos: modelo detallado (se funden las mallas por material para no saturar la GPU, sobre todo en las Quest) ---------- */
+  let ET = null;
+  function enemyTex() {
+    if (ET) return ET;
+    const mk = (draw) => {
+      const c = document.createElement('canvas'); c.width = c.height = 128;
+      draw(c.getContext('2d'), 128);
+      const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; return t;
     };
-    const skin = M([0xd9a77e, 0xc68a62, 0xa8704a, 0xe3b894][(Math.random() * 4) | 0], 0.8);
-    const dark = M(0x1a1410), leather = M(0x3b2616), gold = M(0xc9a441, 0.4, 0.6), steel = M(0x2a2a2e, 0.4, 0.7);
-    const big = type === 'brute', long = type === 'rifle';
-
-    // piernas con botas
-    const legs = [-0.16, 0.16].map((x) => {
-      const pv = new THREE.Group(); pv.position.set(x, 0.92, 0); g.add(pv);
-      add(new THREE.CapsuleGeometry(0.115, 0.6, 4, 8), M(T.pants), 0, -0.46, 0, pv);
-      add(new THREE.BoxGeometry(0.2, 0.2, 0.36), leather, 0, -0.86, 0.05, pv);
-      add(new THREE.BoxGeometry(0.2, 0.05, 0.1), dark, 0, -0.95, 0.2, pv);
-      return pv;
+    return (ET = {
+      cloth: mk((g, n) => {                                   // tela tejida con arrugas
+        g.fillStyle = '#e4e4e4'; g.fillRect(0, 0, n, n);
+        for (let y = 0; y < n; y += 2) { g.fillStyle = `rgba(0,0,0,${R(0.05, 0.16)})`; g.fillRect(0, y, n, 1); }
+        for (let x = 0; x < n; x += 2) { g.fillStyle = `rgba(255,255,255,${R(0.03, 0.1)})`; g.fillRect(x, 0, 1, n); }
+        for (let i = 0; i < 40; i++) { g.strokeStyle = `rgba(0,0,0,${R(0.05, 0.14)})`; g.beginPath(); g.moveTo(R(0, n), R(0, n)); g.lineTo(R(0, n), R(0, n)); g.stroke(); }
+      }),
+      leather: mk((g, n) => {                                 // cuero curtido con grietas
+        g.fillStyle = '#d8d8d8'; g.fillRect(0, 0, n, n);
+        for (let i = 0; i < 700; i++) { g.fillStyle = `rgba(0,0,0,${R(0.03, 0.12)})`; g.fillRect(R(0, n), R(0, n), R(1, 5), R(1, 2)); }
+        for (let i = 0; i < 25; i++) { g.strokeStyle = 'rgba(0,0,0,.18)'; g.beginPath(); const x = R(0, n), y = R(0, n); g.moveTo(x, y); g.lineTo(x + R(-14, 14), y + R(-14, 14)); g.stroke(); }
+      }),
+      skin: mk((g, n) => {                                    // piel con poros y rubor
+        g.fillStyle = '#f2f2f2'; g.fillRect(0, 0, n, n);
+        for (let i = 0; i < 900; i++) { g.fillStyle = `rgba(90,40,20,${R(0.02, 0.09)})`; g.fillRect(R(0, n), R(0, n), 1, 1); }
+        for (let i = 0; i < 12; i++) { g.fillStyle = 'rgba(190,80,60,.05)'; g.beginPath(); g.arc(R(0, n), R(0, n), R(6, 20), 0, 7); g.fill(); }
+      }),
     });
-    // torso, chaleco, cinturón con hebilla y funda
-    add(new THREE.CylinderGeometry(0.27, 0.23, 0.72, 12), M(T.shirt), 0, 1.27, 0);
-    add(new THREE.CylinderGeometry(0.29, 0.245, 0.5, 12, 1, false, 0.55, Math.PI * 2 - 1.1), M(big ? 0x3a2a24 : 0x4a3220), 0, 1.3, 0);
-    add(new THREE.CylinderGeometry(0.245, 0.245, 0.07, 12), dark, 0, 0.93, 0);
-    add(new THREE.BoxGeometry(0.1, 0.08, 0.03), gold, 0, 0.93, 0.25);
-    add(new THREE.BoxGeometry(0.09, 0.26, 0.1), leather, 0.26, 0.82, 0.04);
-    if (!long) add(new THREE.BoxGeometry(0.06, 0.8, 0.04), leather, 0, 1.27, 0.255, g, [0, 0, 0.62]);   // bandolera
-    if (long) add(new THREE.CylinderGeometry(0.3, 0.4, 0.95, 12, 1, true), M(0x4a4132), 0, 0.72, 0);    // abrigo largo
-    if (big) {                                                                                             // poncho con cuello de piel
-      add(new THREE.CylinderGeometry(0.2, 0.56, 0.62, 14, 1, true), M(0x2a1c1c), 0, 1.2, 0);
-      add(new THREE.TorusGeometry(0.26, 0.075, 6, 14), M(0x6b5a48), 0, 1.52, 0, g, [Math.PI / 2, 0, 0]);
-      for (const sx of [-1, 1]) add(new THREE.SphereGeometry(0.15, 8, 6), steel, sx * 0.36, 1.5, 0);   // hombreras
+  }
+  const GEO = {};
+  const geo = (k, f) => GEO[k] || (GEO[k] = f());
+  const UB = () => geo('b', () => new THREE.BoxGeometry(1, 1, 1));
+  const US = () => geo('s', () => new THREE.SphereGeometry(1, 14, 10));
+  function mergeGroup(group) {          // funde las mallas de un grupo por material
+    group.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(group.matrixWorld).invert(), buckets = new Map(), rm = [], tmp = new THREE.Matrix4();
+    group.traverse((o) => {
+      if (!o.isMesh) return;
+      for (let p = o; p && p !== group; p = p.parent) if (p.userData.keep) return;
+      const gm = o.geometry.clone().applyMatrix4(tmp.multiplyMatrices(inv, o.matrixWorld));
+      if (!buckets.has(o.material)) buckets.set(o.material, []);
+      buckets.get(o.material).push(gm); rm.push(o);
+    });
+    rm.forEach((o) => o.parent.remove(o));
+    for (const [m, list] of buckets) {
+      const mg = mergeGeometries(list, false);
+      if (!mg) continue;
+      list.forEach((x) => x.dispose());
+      const mesh = new THREE.Mesh(mg, m); mesh.castShadow = true; group.add(mesh);
     }
-    // cabeza, rostro, bigote o pañuelo
-    add(new THREE.CylinderGeometry(0.07, 0.08, 0.1, 8), skin, 0, 1.6, 0);
-    add(new THREE.SphereGeometry(0.17, 14, 12), skin, 0, 1.74, 0);
-    for (const sx of [-1, 1]) add(new THREE.SphereGeometry(0.022, 6, 6), dark, sx * 0.066, 1.77, 0.15);
-    add(new THREE.BoxGeometry(0.04, 0.05, 0.04), skin, 0, 1.73, 0.17);
-    if (type === 'bandit') {
-      add(new THREE.CylinderGeometry(0.178, 0.178, 0.1, 12, 1, true), M(T.band), 0, 1.68, 0);          // pañuelo sobre la cara
-      add(new THREE.BoxGeometry(0.3, 0.2, 0.03), M(T.band), 0, 1.64, 0.14, g, [0.25, 0, 0]);
-    } else {
-      add(new THREE.BoxGeometry(0.15, 0.035, 0.04), dark, 0, 1.69, 0.165);                              // bigote
-      if (big) add(new THREE.SphereGeometry(0.15, 8, 6), dark, 0, 1.62, 0.07);                           // barba
-      if (long) { add(new THREE.CylinderGeometry(0.178, 0.178, 0.06, 12, 1, true), M(T.band), 0, 1.6, 0); }
-    }
-    // sombrero (ala + copa + cinta)
-    const brim = long ? 0.42 : big ? 0.34 : 0.36;
-    add(new THREE.CylinderGeometry(brim, brim, 0.025, 20), M(T.hat), 0, 1.85, 0);
-    add(new THREE.CylinderGeometry(0.15, 0.19, big ? 0.24 : 0.19, 14), M(T.hat), 0, big ? 1.97 : 1.95, 0);
-    add(new THREE.CylinderGeometry(0.193, 0.193, 0.045, 14), M(T.band), 0, 1.89, 0);
-    // brazos y armas
-    const arm = (sx, rx, ry, rz) => {
-      const pv = new THREE.Group(); pv.position.set(sx * 0.34, 1.5, 0); pv.rotation.order = 'YXZ'; pv.rotation.set(rx, ry, rz); g.add(pv);
-      add(new THREE.CapsuleGeometry(0.075, 0.5, 4, 8), M(T.shirt), 0, -0.3, 0, pv);
-      add(new THREE.SphereGeometry(0.075, 8, 6), skin, 0, -0.66, 0, pv);
-      return pv;
+    return group;
+  }
+  function makeEnemy(type = 'bandit') {
+    const T = TYPES[type], big = type === 'brute', long = type === 'rifle', TX = enemyTex(), mm = [];
+    const g = new THREE.Group();
+    const MT = (c, r = 0.85, m = 0, tex = 'cloth') => {
+      const x = new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m, map: tex ? TX[tex] : null, bumpMap: tex ? TX[tex] : null, bumpScale: 0.6 });
+      mm.push(x); return x;
     };
-    if (type === 'bandit') {                                  // revólver a una mano
-      arm(1, -1.35, 0, 0); arm(-1, 0.08, 0, -0.12);
-      const rv = buildRevolver(); rv.scale.setScalar(1.35); rv.rotation.y = Math.PI; rv.position.set(0.34, 1.37, 0.66); g.add(rv);
-    } else {                                                   // arma larga a dos manos
-      arm(1, -1.3, -0.3, 0); arm(-1, -1.3, 0.35, 0);
-      const lg = buildLongGun(long ? 1.25 : 0.95, big); lg.rotation.y = Math.PI; lg.position.set(0.02, 1.38, 0.62); g.add(lg);
+    const P = {
+      skin: MT([0xd9a77e, 0xc68a62, 0xa8704a, 0xe3b894][(Math.random() * 4) | 0], 0.7, 0, 'skin'),
+      shirt: MT(T.shirt), pants: MT(T.pants), vest: MT(big ? 0x3a2a24 : 0x4a3220, 0.8, 0, 'leather'),
+      leather: MT(0x3b2616, 0.7, 0, 'leather'), dark: MT(0x15110e, 0.8, 0, null), steel: MT(0x2a2d33, 0.35, 0.85, null),
+      brass: MT(0xc9a441, 0.3, 0.85, null), hat: MT(T.hat), band: MT(T.band), white: MT(0xe8e4d8, 0.5, 0, null),
+      coat: MT(long ? 0x4a4132 : big ? 0x2a1c1c : T.shirt), fur: MT(0x6b5a48, 1), red: MT(0x9a1c14, 0.6, 0, null),
+    };
+    const add = (parent, g0, m, x, y, z, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) => {
+      const o = new THREE.Mesh(g0, P[m]); o.position.set(x, y, z); o.rotation.set(rx, ry, rz); o.scale.set(sx, sy, sz); parent.add(o); return o;
+    };
+    const box = (p, m, w, h, d, x, y, z, rx, ry, rz) => add(p, UB(), m, x, y, z, rx, ry, rz, w, h, d);
+    const sph = (p, m, r, x, y, z, sx = 1, sy = 1, sz = 1) => add(p, US(), m, x, y, z, 0, 0, 0, r * sx, r * sy, r * sz);
+    const cyl = (p, m, rt, rb, h, x, y, z, rx = 0, ry = 0, rz = 0, seg = 12, open = false, ts = 0, tl = Math.PI * 2) =>
+      add(p, geo(`c${rt}_${rb}_${h}_${seg}_${open}_${ts}_${tl}`, () => new THREE.CylinderGeometry(rt, rb, h, seg, 1, open, ts, tl)), m, x, y, z, rx, ry, rz);
+    const caps = (p, m, r, len, x, y, z, rx = 0, ry = 0, rz = 0) => add(p, geo(`k${r}_${len}`, () => new THREE.CapsuleGeometry(r, len, 4, 8)), m, x, y, z, rx, ry, rz);
+    const HIP = 0.92, Y = (y) => y - HIP;
+
+    // ---- piernas: pantalón, caña de bota, bota con suela, espuela y puntera metálica ----
+    const legs = [-0.16, 0.16].map((x) => {
+      const pv = new THREE.Group(); pv.position.set(x, HIP, 0);
+      caps(pv, 'pants', big ? 0.14 : 0.115, 0.6, 0, -0.46, 0);
+      cyl(pv, 'leather', 0.125, 0.135, 0.32, 0, -0.74, 0.01, 0, 0, 0, 10);
+      box(pv, 'leather', 0.21, 0.18, 0.38, 0, -0.87, 0.06);
+      box(pv, 'dark', 0.22, 0.05, 0.4, 0, -0.96, 0.06);
+      cyl(pv, 'brass', 0.03, 0.03, 0.03, 0, -0.9, -0.15, 0, 0, Math.PI / 2, 8);
+      if (big) box(pv, 'steel', 0.21, 0.09, 0.12, 0, -0.9, 0.24);
+      mergeGroup(pv); g.add(pv); return pv;
+    });
+
+    // ---- torso (todo lo que se mueve junto va dentro de U) ----
+    const U = new THREE.Group(); U.position.set(0, HIP, 0); g.add(U);
+    cyl(U, 'shirt', 0.27 * (big ? 1.12 : 1), 0.23, 0.72, 0, Y(1.27), 0, 0, 0, 0, 14);
+    cyl(U, 'vest', 0.29 * (big ? 1.12 : 1), 0.245, 0.5, 0, Y(1.3), 0, 0, 0, 0, 14, false, 0.55, Math.PI * 2 - 1.1);
+    for (let i = 0; i < 4; i++) sph(U, 'dark', 0.013, 0, Y(1.55 - i * 0.11), 0.268);                      // botones
+    for (const sx of [-1, 1]) {                                                                              // tirantes y cuello de camisa
+      box(U, 'leather', 0.045, 0.72, 0.03, sx * 0.1, Y(1.3), 0.262);
+      box(U, 'white', 0.09, 0.03, 0.08, sx * 0.05, Y(1.62), 0.2, 0.3, 0, sx * 0.4);
     }
+    cyl(U, 'dark', 0.245, 0.245, 0.07, 0, Y(0.95), 0, 0, 0, 0, 14);                                         // cinturón
+    box(U, 'brass', 0.1, 0.075, 0.03, 0, Y(0.95), 0.252);
+    for (let k = -4; k <= 4; k++) { const a = k * 0.22; if (Math.abs(k) < 1) continue; cyl(U, 'brass', 0.014, 0.014, 0.07, Math.sin(a) * 0.255, Y(0.99), Math.cos(a) * 0.255, 0, 0, 0, 6); }  // cartuchos del cinturón
+    box(U, 'leather', 0.09, 0.26, 0.1, 0.27, Y(0.82), 0.04); box(U, 'steel', 0.05, 0.06, 0.06, 0.27, Y(0.97), 0.05);    // funda
+    if (big) { box(U, 'leather', 0.09, 0.26, 0.1, -0.27, Y(0.82), 0.04); box(U, 'steel', 0.05, 0.06, 0.06, -0.27, Y(0.97), 0.05); }
+    if (long) box(U, 'leather', 0.05, 0.28, 0.07, -0.26, Y(0.8), 0.0, 0, 0, 0.15);                           // vaina de cuchillo
+    // bandolera con balas / cartuchos de escopeta
+    box(U, 'leather', 0.07, 0.86, 0.04, 0, Y(1.28), 0.262, 0, 0, 0.62);
+    for (let i = 0; i < 7; i++) { const t = (i - 3) * 0.105; cyl(U, big ? 'red' : 'brass', 0.017, 0.017, 0.07, -Math.sin(0.62) * t * 1 + 0, Y(1.28) + Math.cos(0.62) * t, 0.29, 0, 0, 0, 6); }
+    if (long) {                                                                                               // abrigo largo con cuello y botones
+      cyl(U, 'coat', 0.3, 0.41, 0.98, 0, Y(0.7), 0, 0, 0, 0, 16, true, 0.5, Math.PI * 2 - 1.0);
+      box(U, 'coat', 0.5, 0.16, 0.12, 0, Y(1.58), -0.17); box(U, 'coat', 0.16, 0.2, 0.1, -0.2, Y(1.56), 0.2, 0.3, 0, 0.5); box(U, 'coat', 0.16, 0.2, 0.1, 0.2, Y(1.56), 0.2, 0.3, 0, -0.5);
+      for (let i = 0; i < 3; i++) { sph(U, 'brass', 0.015, -0.14, Y(1.2 - i * 0.2), 0.3); sph(U, 'brass', 0.015, 0.14, Y(1.2 - i * 0.2), 0.3); }
+    }
+    if (big) {                                                                                                // poncho con flecos, cuello de piel y hombreras remachadas
+      cyl(U, 'coat', 0.2, 0.58, 0.62, 0, Y(1.2), 0, 0, 0, 0, 16, true);
+      for (let i = 0; i < 22; i++) { const a = (i / 22) * Math.PI * 2; box(U, 'fur', 0.03, 0.14, 0.03, Math.sin(a) * 0.58, Y(0.86), Math.cos(a) * 0.58); }
+      add(U, geo('tor', () => new THREE.TorusGeometry(0.27, 0.08, 6, 16)), 'fur', 0, Y(1.56), 0, Math.PI / 2);
+      for (const sx of [-1, 1]) { sph(U, 'steel', 0.16, sx * 0.4, Y(1.52), 0, 1, 0.7, 1); for (let k = 0; k < 4; k++) sph(U, 'brass', 0.014, sx * (0.4 + Math.cos(k * 1.6) * 0.1), Y(1.6), Math.sin(k * 1.6) * 0.1); }
+      sph(U, 'white', 0.05, 0, Y(0.96), 0.27, 1, 1.1, 0.5);                                                    // calavera en la hebilla
+    }
+    // ---- cabeza y rostro ----
+    cyl(U, 'skin', 0.075, 0.085, 0.1, 0, Y(1.6), 0, 0, 0, 0, 8);
+    sph(U, 'skin', 0.17, 0, Y(1.74), 0, 1, 1.05, 1);
+    for (const sx of [-1, 1]) {
+      sph(U, 'skin', 0.04, sx * 0.17, Y(1.74), 0, 0.6, 1.1, 1);                                              // orejas
+      sph(U, 'white', 0.032, sx * 0.065, Y(1.77), 0.145, 1, 0.7, 0.5); sph(U, 'dark', 0.016, sx * 0.065, Y(1.77), 0.165);   // ojos
+      box(U, 'dark', 0.095, 0.022, 0.025, sx * 0.065, Y(1.822), 0.152, 0, 0, sx * 0.3);                     // cejas fruncidas
+    }
+    add(U, geo('nose', () => new THREE.ConeGeometry(0.025, 0.07, 5)), 'skin', 0, Y(1.725), 0.18, Math.PI / 2 + 0.4);
+    if (type === 'bandit') {
+      cyl(U, 'band', 0.178, 0.18, 0.11, 0, Y(1.68), 0, 0, 0, 0, 14, true);                                    // pañuelo sobre la cara
+      box(U, 'band', 0.28, 0.2, 0.03, 0, Y(1.63), 0.14, 0.25); box(U, 'band', 0.06, 0.18, 0.03, 0.14, Y(1.52), -0.05, 0.1, 0, 0.5);
+    } else {
+      box(U, 'dark', 0.075, 0.012, 0.02, 0, Y(1.66), 0.163);                                                  // boca
+      box(U, 'dark', 0.15, 0.04, 0.04, 0, Y(1.69), 0.165);                                                    // bigote
+      if (big) { sph(U, 'dark', 0.15, 0, Y(1.6), 0.07, 1.05, 0.8, 1); for (let i = 0; i < 3; i++) box(U, 'dark', 0.02, 0.1, 0.02, (i - 1) * 0.05, Y(1.5), 0.16); }
+      if (long) { cyl(U, 'band', 0.18, 0.2, 0.08, 0, Y(1.6), 0, 0, 0, 0, 12, true); box(U, 'red', 0.04, 0.3, 0.02, 0.13, Y(1.42), -0.12, 0.2, 0, 0.15); }
+      if (Math.random() < 0.5) box(U, 'red', 0.01, 0.1, 0.01, -0.11, Y(1.72), 0.14, 0, 0, 0.6);              // cicatriz
+    }
+    // ---- sombrero: ala, copa abollada, cinta con adornos ----
+    const brim = long ? 0.44 : big ? 0.36 : 0.37;
+    cyl(U, 'hat', brim, brim, 0.025, 0, Y(1.85), 0, 0, 0, 0, 22);
+    cyl(U, 'hat', brim * 0.9, brim * 0.9, 0.02, 0, Y(1.87), 0, 0, 0, 0.05, 22);
+    cyl(U, 'hat', 0.15, 0.19, big ? 0.25 : 0.2, 0, Y(big ? 1.97 : 1.95), 0, 0, 0, 0, 14);
+    box(U, 'hat', 0.13, 0.04, 0.24, 0, Y(big ? 2.1 : 2.06), 0);                                              // abolladura de la copa
+    cyl(U, 'band', 0.194, 0.194, 0.045, 0, Y(1.89), 0, 0, 0, 0, 14);
+    for (let i = 0; i < 6; i++) { const a = i * 1.05; sph(U, 'brass', 0.014, Math.sin(a) * 0.2, Y(1.89), Math.cos(a) * 0.2); }
+    if (long) { cyl(U, 'dark', 0.045, 0.045, 0.04, -0.07, Y(1.93), 0.19, Math.PI / 2, 0, 0, 10); cyl(U, 'dark', 0.045, 0.045, 0.04, 0.07, Y(1.93), 0.19, Math.PI / 2, 0, 0, 10); box(U, 'leather', 0.2, 0.025, 0.02, 0, Y(1.93), 0.19); }   // antiparras
+
+    // ---- brazos con puño y mano (guante en el tirador y el bruto) ----
+    const arm = (sx, rx, ry, rz) => {
+      const pv = new THREE.Group(); pv.position.set(sx * (big ? 0.4 : 0.34), Y(1.5), 0); pv.rotation.order = 'YXZ'; pv.rotation.set(rx, ry, rz);
+      caps(pv, big ? 'coat' : 'shirt', big ? 0.1 : 0.075, 0.5, 0, -0.3, 0);
+      cyl(pv, 'leather', 0.085, 0.085, 0.07, 0, -0.6, 0, 0, 0, 0, 10);
+      sph(pv, big || long ? 'dark' : 'skin', 0.075, 0, -0.67, 0);
+      mergeGroup(pv); pv.userData.keep = true; U.add(pv); return pv;
+    };
+    let armR, armL, baseR, baseL;
+    if (type === 'bandit') { baseR = -1.35; baseL = 0.08; armR = arm(1, baseR, 0, 0); armL = arm(-1, baseL, 0, -0.12); }
+    else { baseR = -1.3; baseL = -1.3; armR = arm(1, baseR, -0.3, 0); armL = arm(-1, baseL, 0.35, 0); }
+    // ---- arma ----
+    let gun;
+    if (type === 'bandit') { gun = buildRevolver(); gun.scale.setScalar(1.35); gun.rotation.y = Math.PI; gun.position.set(0.34, Y(1.37), 0.66); }
+    else { gun = buildLongGun(long ? 1.25 : 0.95, big); gun.rotation.y = Math.PI; gun.position.set(0.02, Y(1.38), 0.62); }
+    gun.updateMatrixWorld(true); mergeGroup(gun); gun.userData.keep = true; U.add(gun);
+    mergeGroup(U);
     g.scale.setScalar(T.sc);
-    const e = { type, T, sc: T.sc, dmg: T.dmg, spd: T.spd, range: T.range, keep: T.keep, cdR: T.cd, pts: T.pts, tr: T.tr, g, mm, legs, hp: T.hp, cd: R(1.5, 3), los: true, losT: 0, vx: 0, vz: 0, aimT: 0, strafeT: R(0.5, 2), aimDur: type === 'rifle' ? 0.6 : type === 'brute' ? 0.45 : 0.35, acc: type === 'rifle' ? 0.75 : type === 'brute' ? 0.5 : 0.55, side: Math.random() < .5 ? 1 : -1, state: 'live', t: 0, flash: 0, ph: R(0, 6) };
+
+    // barra de vida (solo aparece al recibir daño)
+    const bar = new THREE.Group(), bw = big ? 1.0 : 0.7;
+    const bg = new THREE.Mesh(new THREE.PlaneGeometry(bw + 0.06, 0.12), new THREE.MeshBasicMaterial({ color: 0x120a07, transparent: true, opacity: 0.8, depthTest: false, fog: false }));
+    const fillG = new THREE.PlaneGeometry(bw, 0.07); fillG.translate(bw / 2, 0, 0);
+    const fill = new THREE.Mesh(fillG, new THREE.MeshBasicMaterial({ color: big ? 0xe08a1a : 0xc8140a, depthTest: false, fog: false }));
+    fill.position.set(-bw / 2, 0, 0.001); bg.renderOrder = 990; fill.renderOrder = 991; bar.add(bg, fill); bar.visible = false; scene.add(bar);
+
+    const e = { type, T, sc: T.sc, dmg: T.dmg, spd: T.spd, range: T.range, keep: T.keep, cdR: T.cd, pts: T.pts, tr: T.tr, g, mm, legs, hp: T.hp, maxHp: T.hp, U, armR, armL, baseR, baseL, bar, fill, rec: 0, barT: 0, ph0: R(0, 6), cd: R(1.5, 3), los: true, losT: 0, vx: 0, vz: 0, aimT: 0, strafeT: R(0.5, 2), aimDur: type === 'rifle' ? 0.6 : type === 'brute' ? 0.45 : 0.35, acc: type === 'rifle' ? 0.75 : type === 'brute' ? 0.5 : 0.55, side: Math.random() < .5 ? 1 : -1, state: 'live', t: 0, flash: 0, ph: R(0, 6) };
     g.userData.enemy = e;
     return e;
   }
+  function disposeEnemy(e) {
+    scene.remove(e.g); e.g.traverse((o) => { if (o.isMesh) o.geometry.dispose(); }); e.mm.forEach((m) => m.dispose());
+    if (e.bar) { scene.remove(e.bar); e.bar.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } }); }
+  }
   function spawnEnemy() {
     const e = makeEnemy(pickType()), [x, z] = far(20, 1.2), Lv = level() - 1;
-    e.hp += e.type === 'brute' ? Math.floor(Lv * 0.6) : (Lv >= 8 ? 1 : 0);   // más resistentes con el nivel
+    // Vida según el tipo y el nivel: el bruto es el más difícil de derribar y gana ~1.6 de vida por nivel
+    e.hp = e.type === 'brute' ? 12 + Math.round(Lv * 1.6) : e.type === 'rifle' ? 4 + Math.floor(Lv * 0.35) : 3 + (Lv >= 8 ? 1 : 0);
+    e.maxHp = e.hp;
     e.spd *= Math.min(1.4, 1 + 0.04 * Lv);                                    // más rápidos
     e.dmg *= Math.min(2, 1 + 0.06 * Lv);                                      // más daño
     e.acc *= Math.min(1.45, 1 + 0.035 * Lv);                                  // mejor puntería
@@ -342,7 +457,7 @@ export function initVR(C) {
   }
   function damage(e, d, p, hand) {
     if (e.state !== 'live') return;
-    e.hp -= d; e.flash = 0.15;
+    e.hp -= d; e.flash = 0.15; e.barT = 4;
     burst(p, 0xc8140a); tone(900, 0.08, 'square', 0.2, 500); haptic(0.6, 80, hand);
     if (e.hp <= 0) {
       e.state = 'dying'; e.t = 0; S.score += Math.round((d >= 3 ? 150 : 100) * e.pts);
@@ -487,34 +602,35 @@ export function initVR(C) {
 
   /* ---------- Escenario ampliado ---------- */
   function scenery() {
-    const rockM = new THREE.MeshStandardMaterial({ color: 0x8a7f72, roughness: 1, flatShading: true });
-    const deadM = C.woodMat(1, 3, 0x6b5a48);
-    for (let i = 0; i < 9; i++) { // árboles secos
+    const deadM = new THREE.MeshStandardMaterial({ color: 0x6b5a48, roughness: 1, map: C.woodMat(1, 3).map, bumpMap: C.woodMat(1, 3).map, bumpScale: 2 });
+    for (let i = 0; i < 9; i++) { // árboles secos retorcidos, con ramas y ramitas
       const [x, z] = far(7, 1, true), t = new THREE.Group();
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.22, 3.6, 6), deadM); trunk.position.y = 1.8;
-      t.add(trunk);
-      for (let k = 0; k < 3; k++) {
-        const b = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.08, 1.4, 5), deadM);
-        b.position.set(Math.sin(k * 2.1) * 0.5, 2.6 + k * 0.3, Math.cos(k * 2.1) * 0.5);
-        b.rotation.set(Math.cos(k * 2.1) * 0.9, 0, -Math.sin(k * 2.1) * 0.9);
-        t.add(b);
+      const lean = R(-0.12, 0.12);
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.26, 3.8, 7), deadM); trunk.position.y = 1.9; trunk.rotation.z = lean; t.add(trunk);
+      for (let k = 0; k < 4; k++) {   // raíces
+        const rt = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.12, 0.9, 5), deadM);
+        rt.position.set(Math.sin(k * 1.6) * 0.3, 0.12, Math.cos(k * 1.6) * 0.3); rt.rotation.set(Math.cos(k * 1.6) * 1.2, 0, -Math.sin(k * 1.6) * 1.2); t.add(rt);
+      }
+      for (let k = 0; k < 6; k++) {
+        const a = k * 2.1 + R(-0.3, 0.3), y = 2.2 + k * 0.28, L = 1.5 - k * 0.1;
+        const b = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.09, L, 5), deadM);
+        b.position.set(Math.sin(a) * 0.45, y, Math.cos(a) * 0.45);
+        b.rotation.set(Math.cos(a) * 0.95, 0, -Math.sin(a) * 0.95); t.add(b);
+        const tw = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.04, 0.8, 4), deadM);   // ramita
+        tw.position.set(Math.sin(a) * 0.95, y + 0.55, Math.cos(a) * 0.95); tw.rotation.set(Math.cos(a) * 0.4, 0, -Math.sin(a) * 0.4 + R(-0.5, 0.5)); t.add(tw);
       }
       t.position.set(x, 0, z); t.rotation.y = R(0, 6);
       t.traverse((o) => { if (o.isMesh) o.castShadow = true; });
       scene.add(t); C.addStaticBox(x, 1.8, z, 0.25, 1.8, 0.25); mapObjs.trees.push([x, z]);
     }
-    for (let i = 0; i < 8; i++) { // formaciones rocosas
+    for (let i = 0; i < 8; i++) { // formaciones rocosas con ruido y degradado
       const s = R(1, 2.2), [x, z] = far(9, s + 0.5, true);
-      const r = new THREE.Mesh(new THREE.IcosahedronGeometry(s, 0), rockM);
-      r.scale.y = 0.7; r.position.set(x, s * 0.5, z); r.rotation.y = R(0, 6);
-      r.castShadow = r.receiveShadow = true; scene.add(r);
+      const r = makeRock(s, [0x8a7f72, 0x9a7a5a, 0x7a6a5a][i % 3]);
+      r.position.set(x, s * 0.45, z); r.rotation.y = R(0, 6); scene.add(r);
+      for (let k = 0; k < 2; k++) {   // piedras pequeñas alrededor
+        const sm = makeRock(s * R(0.25, 0.45), 0x8a7f72); sm.position.set(x + R(-s, s) * 1.4, s * 0.1, z + R(-s, s) * 1.4); scene.add(sm);
+      }
       C.addStaticBox(x, s * 0.5, z, s * 0.7, s * 0.5, s * 0.7); mapObjs.rocks.push([x, z, s]);
-    }
-    for (let i = 0; i < 14; i++) { // mesetas lejanas para dar profundidad
-      const a = (i / 14) * Math.PI * 2, d = R(56, 68), ww = R(8, 16), h = R(8, 22);
-      const m = new THREE.Mesh(new THREE.CylinderGeometry(ww * 0.7, ww, h, 7),
-        new THREE.MeshStandardMaterial({ color: 0x7a5a45, roughness: 1, flatShading: true }));
-      m.position.set(Math.cos(a) * d, h / 2, Math.sin(a) * d); scene.add(m);
     }
   }
   // Objetos físicos (barriles, rocas, pelota) en posiciones aleatorias; la pirámide de cajas queda fija
@@ -765,7 +881,7 @@ export function initVR(C) {
   function restart() {
     lastLvl = 1; S.hp = MAXHP; S.score = 0; S.over = 0; S.inv = 1.5; S.deadT = 0; S.regen = 0; S.msgT = 0; S.hurt = 0;
     showDeath(false);
-    enemies.splice(0).forEach((e) => scene.remove(e.g));
+    enemies.splice(0).forEach(disposeEnemy);
     picks.forEach((p) => { p.visible = true; p.userData.wait = 0; p.userData.born = -99; placePick(p); });
     scatter(); C.resetObjects();
     heroBody.position.set(2, 0.95, 2.5); heroBody.velocity.setZero();
@@ -822,9 +938,9 @@ export function initVR(C) {
       });
       line(`NIVEL ${level()}   ·   PUNTOS ${S.score}`, 70, 520, 34, '#ead9b0');
     } else {
-      [['Stick izquierdo', 'Moverse'], ['Grip izquierdo', 'Correr (mantener)'], ['Stick derecho', 'Girar 45°'],
-       ['Gatillo', 'Disparar'], ['Botón A', 'Saltar'], ['Botón Y', 'Pausa']].forEach(([a, b], i) => {
-        line(a, 70, 190 + i * 62, 36, '#ead9b0'); line(b, 520, 190 + i * 62, 36);
+      [['Stick izquierdo', 'Moverse'], ['Grip izquierdo', 'Correr (mantener)'], ['Stick derecho', 'Cámara libre'],
+       ['Pulsar stick der.', 'Centrar vista'], ['Gatillo', 'Disparar'], ['Botón A', 'Saltar'], ['Botón Y', 'Pausa']].forEach(([a, b], i) => {
+        line(a, 70, 170 + i * 52, 32, '#ead9b0'); line(b, 520, 170 + i * 52, 32);
       });
       line('Atrás', 70, 540, 40); g.font = `40px ${FF}`;
       g.save(); g.translate(70 + g.measureText('Atrás').width + 24, 540); keycap(g, 'A', 0, 0); g.restore();
@@ -858,25 +974,42 @@ export function initVR(C) {
 
   /* ---------- Locomoción VR: stick izq. mueve (grip = correr), stick der. gira 45°, A salta ---------- */
   const f = new THREE.Vector3();
-  const TURN_SPEED = 1.9;   // giro con el stick derecho, rad/s (≈110°/s a tope)
-  let turnV = 0;
+  // Stick derecho = cámara libre y fluida: izquierda/derecha gira el cuerpo, arriba/abajo inclina la vista.
+  // Se gira alrededor de la cabeza (no de los pies) para que no haya tirones ni se mueva el punto de vista.
+  const TURN_SPEED = 2.2, PITCH_SPEED = 1.5, PITCH_MAX = 1.05;     // rad/s, rad/s y límite de inclinación (~60°)
+  let turnV = 0, pitchV = 0, vrYaw = 0, vrPitch = 0;
+  rig.rotation.order = 'YXZ';
+  const camLocal = new THREE.Vector3(), headOff = new THREE.Vector3(), eul = new THREE.Euler(0, 0, 0, 'YXZ');
+  let rPrev = false;
   function vrMove(dt) {
-    rig.position.set(heroBody.position.x, heroBody.position.y - C.HERO_FEET, heroBody.position.z);
-    let mx = 0, mz = 0, run = false, turn = 0;
+    let mx = 0, mz = 0, run = false, tx = 0, ty = 0, click = false;
     for (const src of renderer.xr.getSession().inputSources) {
       const a = src.gamepad?.axes, b = src.gamepad?.buttons;
       if (!a || a.length < 4) continue;
       if (src.handedness === 'left') { mx = a[2]; mz = -a[3]; run = !!b[1]?.pressed; }
       if (src.handedness === 'right') {
-        const ax = Math.abs(a[2]) < 0.15 ? 0 : Math.sign(a[2]) * (Math.abs(a[2]) - 0.15) / 0.85;   // zona muerta + giro proporcional
-        turn = ax;
+        const dz = (v) => Math.abs(v) < 0.12 ? 0 : Math.sign(v) * (Math.abs(v) - 0.12) / 0.88;     // zona muerta + respuesta proporcional
+        tx = dz(a[2]); ty = dz(a[3]); click = !!b[3]?.pressed;
         if (b[4]?.pressed && C.isGrounded()) heroBody.velocity.y = CONFIG.jumpSpeed;
       }
     }
-    turnV += (turn * TURN_SPEED - turnV) * Math.min(1, dt * 12);   // suavizado: arranca y frena sin tirones
-    rig.rotation.y -= turnV * dt;
+    if (click && !rPrev) vrPitch = 0;                                  // pulsar el stick derecho centra la vista
+    rPrev = click;
+    // suavizado: la velocidad de giro acelera y frena de forma gradual (sin saltos)
+    const k = Math.min(1, dt * 10);
+    turnV += (tx * TURN_SPEED - turnV) * k; pitchV += (-ty * PITCH_SPEED - pitchV) * k;
+    vrYaw -= turnV * dt;
+    vrPitch = THREE.MathUtils.clamp(vrPitch + pitchV * dt, -PITCH_MAX, PITCH_MAX);
+    rig.rotation.set(vrPitch, vrYaw, 0);
+    // la posición de la plataforma se calcula para que la cabeza quede fija y la vista gire sobre ella
+    camLocal.copy(camera.position);
+    headOff.copy(camLocal).applyEuler(eul.set(vrPitch, vrYaw, 0, 'YXZ'));
+    rig.position.set(heroBody.position.x + camLocal.x - headOff.x, heroBody.position.y - C.HERO_FEET + camLocal.y - headOff.y, heroBody.position.z + camLocal.z - headOff.z);
+    // movimiento relativo a hacia dónde mira la cabeza (en el plano horizontal)
     if (Math.hypot(mx, mz) < 0.15) mx = mz = 0;
-    camera.getWorldDirection(f); f.y = 0; f.normalize();
+    camera.getWorldDirection(f); f.y = 0;
+    if (f.lengthSq() < 0.04) f.set(-Math.sin(vrYaw), 0, -Math.cos(vrYaw));
+    f.normalize();
     const sp = run ? CONFIG.runSpeed : CONFIG.walkSpeed;
     heroBody.velocity.x = (f.x * mz - f.z * mx) * sp;
     heroBody.velocity.z = (f.z * mz + f.x * mx) * sp;
@@ -886,8 +1019,9 @@ export function initVR(C) {
   }
 
   /* ---------- Bucle del juego ---------- */
+  const camQ = new THREE.Quaternion(), type0 = (e) => e.type;
   function update(dt, t, inVR, running) {
-    live = running; nowT = t;
+    live = running; nowT = t; camera.getWorldQuaternion(camQ);
     cd = Math.max(0, cd - dt);
     const hp0 = heroBody.position;
 
@@ -931,7 +1065,7 @@ export function initVR(C) {
         if (gT <= 0 || nearestFree(hp0.x, hp0.z) !== gSrc) { gT = 0.3; flowFrom(hp0.x, hp0.z); }
         for (const e of enemies) {
           if (e.state === 'dying') {
-            e.t += dt; e.g.rotation.x = -Math.min(1, e.t / 0.4) * Math.PI / 2;
+            e.t += dt; e.g.rotation.x = -Math.min(1, e.t / 0.4) * Math.PI / 2; if (e.bar) e.bar.visible = false;
             if (e.t > 1.6) e.state = 'gone';
             continue;
           }
@@ -988,6 +1122,20 @@ export function initVR(C) {
           const sw = Math.min(1, spd / 1.5);
           e.legs[0].rotation.x = Math.sin(e.ph) * 0.7 * sw;
           e.legs[1].rotation.x = -Math.sin(e.ph) * 0.7 * sw;
+          // cuerpo: respiración, balanceo al caminar, inclinación y retroceso del disparo
+          e.rec = Math.max(0, e.rec - dt * 5);
+          e.U.position.y = 0.92 + Math.abs(Math.sin(e.ph)) * 0.035 * sw;
+          e.U.scale.y = 1 + Math.sin(t * 2.2 + e.ph0) * 0.012;
+          e.U.rotation.x = 0.07 * sw + (aiming ? 0.05 : 0) - e.rec * 0.14;
+          e.U.rotation.z = Math.sin(e.ph) * 0.03 * sw;
+          e.armR.rotation.x = e.baseR - e.rec * 0.35 - (aiming ? 0.06 : 0);
+          if (type0(e) === 'bandit') e.armL.rotation.x = e.baseL + Math.sin(e.ph + Math.PI) * 0.55 * sw; else e.armL.rotation.x = e.baseL - e.rec * 0.25;
+          if (e.bar) {                                                  // barra de vida sobre la cabeza
+            e.barT = Math.max(0, e.barT - dt);
+            const show = e.barT > 0 && e.hp > 0;
+            e.bar.visible = show;
+            if (show) { e.bar.position.set(e.g.position.x, 2.5 * e.sc, e.g.position.z); e.bar.quaternion.copy(camQ); e.fill.scale.x = Math.max(0.001, e.hp / e.maxHp); }
+          }
           e.flash -= dt;
           e.mm.forEach((m) => m.emissive.setHex(e.flash > 0 ? 0xaa2200 : (aiming ? 0x331000 : 0)));
 
@@ -995,7 +1143,7 @@ export function initVR(C) {
           if (aiming) {
             e.aimT -= dt;
             if (e.aimT <= 0) {
-              e.cd = R(e.cdR[0], e.cdR[1]);
+              e.cd = R(e.cdR[0], e.cdR[1]); e.rec = 1;
               const fx = Math.sin(e.g.rotation.y), fz = Math.cos(e.g.rotation.y);
               const a = new THREE.Vector3(e.g.position.x + fx * 0.5, 1.3 * e.sc, e.g.position.z + fz * 0.5);
               const b = new THREE.Vector3(hp0.x, hp0.y + 0.4, hp0.z);
@@ -1036,8 +1184,7 @@ export function initVR(C) {
     }
     for (let i = enemies.length - 1; i >= 0; i--) {
       if (enemies[i].state !== 'gone') continue;
-      enemies[i].g.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
-      scene.remove(enemies[i].g); enemies.splice(i, 1);
+      disposeEnemy(enemies[i]); enemies.splice(i, 1);
     }
     for (let i = parts.length - 1; i >= 0; i--) {
       const p = parts[i]; p.life -= dt; p.v.y -= 9 * dt; p.m.position.addScaledVector(p.v, dt);
@@ -1056,7 +1203,7 @@ export function initVR(C) {
   /* ---------- Entrada/salida de VR ---------- */
   renderer.xr.addEventListener('sessionstart', () => { [100, 400, 1000].forEach((ms) => setTimeout(C.ensureRunning, ms)); });
   renderer.xr.addEventListener('sessionend', () => {
-    rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0);
+    rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); vrYaw = vrPitch = turnV = pitchV = 0;
     setVrPause(false);
     hero.group.visible = true; wasVR = false;
     camera.position.copy(controls.target).add(new THREE.Vector3(0, 2, 3.2));
