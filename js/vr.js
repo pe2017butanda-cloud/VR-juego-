@@ -473,7 +473,12 @@ export function initVR(C) {
     if (!hit) return null;
     let o = hit.object;
     while (o && !o.userData.enemy) o = o.parent;
-    if (o) damage(o.userData.enemy, hit.point.y > 1.55 * o.userData.enemy.sc ? 3 : 1, hit.point, hand); // cabeza = muerte directa
+    if (o) {
+      const en = o.userData.enemy;
+      const head = hit.point.y - o.position.y > 1.55 * en.sc;                 // altura del impacto sobre los pies (cabeza y sombrero)
+      if (head) { damage(en, Math.max(en.hp, 3), hit.point, hand); burst(hit.point, 0xffd27a, 10); }   // disparo a la cabeza = muerte instantánea (todos los tipos)
+      else damage(en, 1, hit.point, hand);
+    }
     return hit.point;
   }
 
